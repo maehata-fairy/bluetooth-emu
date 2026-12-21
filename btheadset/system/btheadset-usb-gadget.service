@@ -1,0 +1,13 @@
+[Unit]
+Description=USB gadget (CDC-ACM serial) for btheadset
+After=sys-kernel-config.mount systemd-modules-load.service
+Before=btheadsetd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/btheadset-usb-gadget
+ExecStop=/usr/local/sbin/btheadset-usb-gadget stop
+
+[Install]
+WantedBy=multi-user.target
