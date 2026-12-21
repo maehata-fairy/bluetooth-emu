@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""PC side client for the Raspberry Pi BT headset emulator (USB serial).
+"""USB serial client for the BT headset emulators (Raspberry Pi / ESP32).
+
+Both devices speak the same line protocol: one command per line, one JSON reply line.
 
   pip install pyserial
-  python hs.py status
-  python hs.py pair on 120
-  python hs.py beep 1000 3
-  python hs.py              # interactive
-  python hs.py -e           # print async events
-  python hs.py -p COM5 list # explicit port (Linux: /dev/ttyACM0, mac: /dev/cu.usbmodem*)
+  python hs.py status                    # auto-detect (Pi gadget 1d6b:0104, or CH340/CP210x/FTDI)
+  python hs.py -p /dev/ttyACM0 pair on   # Pi   (Windows: COMx, mac: /dev/cu.usbmodem*)
+  python hs.py -p /dev/ttyUSB0 beep      # ESP32
+  python hs.py                           # interactive
+  python hs.py -e                        # stream events (and ESP32 log lines)
 """
 import argparse, json, shlex, sys, time
 
