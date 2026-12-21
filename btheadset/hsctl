@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Local client for btheadsetd (unix socket).  hsctl status / hsctl pair on 60 / hsctl -e (events)"""
+import json, os, shlex, socket, sys
+
+path = os.environ.get("HS_SOCK", os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "btheadset.sock"))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(path)
+f = s.makefile("rwb")
+
+
+def cmd(line):
+    f.write((line + "\n").encode()); f.flush()
+    while True:
+        l = f.readline()
+        if not l:
+            sys.exit("disconnected")
+        o = json.loads(l)
+        if "event" in o:
+            print(json.dumps(o, ensure_ascii=False)); continue
+        print(json.dumps(o, ensure_ascii=False, indent=2))
+        return o
+
+
+args = sys.argv[1:]
+if args == ["-e"]:
+    cmd("events on")
+    for l in f:
+        print(l.decode().strip(), flush=True)
+elif args:
+    o = cmd(" ".join(shlex.quote(a) for a in args))
+    sys.exit(0 if o.get("ok") else 1)
+else:
+    while True:
+        try:
+            line = input("hs> ")
+        except EOFError:
+            break
+        if line.strip():
+            cmd(line)
