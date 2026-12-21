@@ -1,0 +1,13 @@
+# local scratch / old material
+/old/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# ESP-IDF build output (sdkconfig is generated from sdkconfig.defaults)
+esp32bt/firmware/build/
+esp32bt/firmware/sdkconfig
+esp32bt/firmware/sdkconfig.old
+esp32bt/firmware/managed_components/
