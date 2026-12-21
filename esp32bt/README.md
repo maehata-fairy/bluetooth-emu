@@ -1,46 +1,51 @@
-# EmuBT for ESP32（Freenove FNK0090A / ESP32-D0WD-V3）
+# ESP32 版 — ビルドと書き込み
 
-Pi 版（btheadsetd）と同じコマンド体系で動く、ESP32 用の Bluetooth ヘッドセットエミュレータ。
-スマホからは「ESP32 Headset」（HFP ヘッドセット + A2DP スピーカー）に見える。
-音声の出力先はないので、受信した音声はレベルのログとしてコンソールに出す。
-送信（スマホのマイク側）はビープ音か無音。
+ESP32 をスマホ用の Bluetooth ヘッドセット「ESP32 Headset」にするファームウェア。
+コマンド体系は Pi 版と同じで、操作方法とコマンド一覧は [トップの README](../README.md) を参照。
 
-## ビルドと書き込み（Pi 上で実行）
-```
-~/esp-idf/install.sh esp32          # 初回のみ（ツールのインストール）
-. ~/esp-idf/export.sh
-cd ~/work/esp32bt/firmware
-idf.py set-target esp32             # 初回のみ
-idf.py -p /dev/ttyUSB0 build flash monitor     # monitor は Ctrl-] で終了
-```
+- 対象：無印 ESP32（従来型の Bluetooth に対応したもの）。動作確認は Freenove FNK0090A（ESP32-D0WD-V3、USB シリアルは CH340）。
+  - ESP32-S3 / C3 などは BLE しか持たず、HFP を使えないので非対応。
+- 音声の出力先はない。スマホから受信した音声は、1 秒ごとの音量レベルとしてログに出る。
+- スマホへ送る音声は、生成したビープか、ファームウェアに埋め込んだ日本語音声。
 
-## 使い方
-UART0（CH340, 115200bps）。1 行 1 コマンド、応答は `{` で始まる JSON の行。
-ESP_LOG のログ（`I (1234) EMUBT: ...`）も同じポートに出る。
-
-```
-python3 hs.py -p /dev/ttyUSB0 status
-python3 hs.py -p /dev/ttyUSB0 pair on 120
-python3 hs.py -p /dev/ttyUSB0 beep 1000 3
-python3 hs.py -p /dev/ttyUSB0 -e        # ログとイベントを流しっぱなしで表示（「何か来た」の確認用）
-```
-`hs.py` は DTR/RTS を個別に操作しないので、ポートを開いても ESP32 はリセットされない。
-（`idf.py monitor` などで開くと、ESP32 はリセットされる）
-
-## コマンド（Pi 版との差分）
-| コマンド | ESP32 版 |
+## 構成
+| ファイル | 内容 |
 |---|---|
-| status / list / pair / remove / name / events / echo / ping | 同じ |
-| connect [addr] / disconnect [addr\|all] | アドレスを省略すると前回接続した機器が対象 |
-| beep [hz] [sec] [vol%] [melody\|pulse\|sweep\|tone] | 送り先はスマホのみ（`jack` は使えない）。SCO が閉じていれば自動で開く |
-| voice [vol%] [repeat] | 埋め込みの日本語音声（「こちらはテスト用ヘッドセットです。聞こえますか？」3.4 秒）をスマホへ送る |
-| rx on\|off | 受信レベルのログを出す / 止める（既定 on） |
-| audio on\|off | SCO を開く / 閉じる |
-| dial / redial / answer / hangup / dtmf | 通話操作 |
-| reboot | ESP32 を再起動 |
-| play / volume | なし（音声の出力先がないため） |
+| `firmware/main/main.c` | ファームウェア本体（Bluedroid：HFP HF + A2DP sink、シリアルのコマンド処理） |
+| `firmware/main/voice_16k.pcm` | 埋め込みの日本語音声（16kHz、16bit、モノラル、生データ、3.4 秒） |
+| `firmware/sdkconfig.defaults` | ビルド設定（BR/EDR のみ、HFP クライアント、SCO を HCI 経由、A2DP sink） |
 
-## コンソールに出るログの例
+## ビルド環境（初回のみ）
+ESP-IDF v6.1 を使う。Raspberry Pi 4（arm64）上でビルドできることを確認済み。
+```
+sudo apt install git cmake ninja-build python3-venv libffi-dev libssl-dev dfu-util libusb-1.0-0 flex bison gperf ccache
+git clone -b v6.1.1 --recursive --shallow-submodules https://github.com/espressif/esp-idf.git ~/esp-idf
+~/esp-idf/install.sh esp32
+```
+
+## ビルドと書き込み
+```
+. ~/esp-idf/export.sh
+cd esp32bt/firmware
+idf.py set-target esp32                 # 初回のみ（sdkconfig が作られる）
+idf.py build
+idf.py -p /dev/ttyUSB0 flash
+idf.py -p /dev/ttyUSB0 monitor          # 起動ログの確認（Ctrl-] で終了。開くと ESP32 はリセットされる）
+```
+起動すると、次のようなログが出る。
+```
+I (1237) EMUBT: EmuBT 0.1-esp32 ready: name "ESP32 Headset" address 88:F1:55:A3:40:42. type 'help'
+```
+書き込み後は前回接続していた機器に自動で再接続する。ペアリング情報と名前は NVS（内蔵フラッシュ）に残る。
+すべて消したいときは `idf.py -p /dev/ttyUSB0 erase-flash` をしてから書き込み直す。
+
+## 動作確認
+```
+python3 ../../client/hs.py -p /dev/ttyUSB0 status
+python3 ../../client/hs.py -p /dev/ttyUSB0 pair on 120      # スマホから「ESP32 Headset」をペアリング
+python3 ../../client/hs.py -p /dev/ttyUSB0 -e               # ログとイベントを流しっぱなしで表示
+```
+ログの例：
 ```
 I (5123) EMUBT: HFP slc_connected D4:3A:2C:82:AC:AE
 I (8200) EMUBT: HFP audio(SCO) connected_msbc
@@ -51,6 +56,27 @@ I (9800) EMUBT: RING!
 I (9810) EMUBT: Caller ID: 09012345678
 ```
 
-## 音声素材のクレジット
-日本語音声は Open JTalk で合成している（声：HTS Voice "NIT ATR503 M001"、Nagoya Institute of Technology、CC-BY 3.0）。
-埋め込み音声は `firmware/main/voice_16k.pcm`（16kHz、16bit、モノラル、生データ）。
+## 埋め込み音声の作り直し
+Open JTalk で合成し、前後の無音を削って、最大音量の 70% に揃えてから生データにする（Pi 上で実行）。
+声のモデルは 48kHz 用なので、16kHz で出力するときは `-p 80` が必要（付けないと話す速さが遅くなる）。
+```
+sudo apt install open-jtalk open-jtalk-mecab-naist-jdic hts-voice-nitech-jp-atr503-m001
+echo "こちらはテスト用ヘッドセットです。聞こえますか？" | open_jtalk \
+  -x /var/lib/mecab/dic/open-jtalk/naist-jdic \
+  -m /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice \
+  -s 16000 -p 80 -ow voice.wav
+python3 - <<'EOF'
+import wave, array
+w = wave.open("voice.wav"); d = array.array("h", w.readframes(w.getnframes()))
+idx = [i for i, x in enumerate(d) if abs(x) > 300]
+d = d[max(0, idx[0] - 800):idx[-1] + 800]
+g = 0.7 * 32767 / max(abs(x) for x in d)
+open("firmware/main/voice_16k.pcm", "wb").write(array.array("h", (int(x * g) for x in d)).tobytes())
+EOF
+```
+文言を変えたら、`main.c` の `c_voice()` にある `"text"` の文字列も合わせて直す。
+アプリ領域の空きは残り約 8%（約 85KB）。これより長い音声を入れるには、パーティションの設定を変える必要がある。
+
+## メモ
+- 通話の音声は、ソフトウェアで直接やりとりする方式（Voice over HCI）。広帯域（mSBC）と通常品質（CVSD）のどちらにも対応している。
+- 送信のビープは、通話アプリのノイズ抑制で崩れやすい。聞き取りにくいときは `voice` か `beep ... pulse` / `sweep` を使う。
