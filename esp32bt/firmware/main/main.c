@@ -33,12 +33,14 @@
 #include "esp_a2dp_api.h"
 #include "esp_a2dp_legacy_api.h"
 
+#include "tts.h"
+
 #define TAG "EMUBT"
-#define VERSION "0.1-esp32"
+#define VERSION "0.2-esp32"
 #define DEFAULT_NAME "ESP32 Headset"
 #define NVS_NS "emubt"
 #define CON_UART CONFIG_ESP_CONSOLE_UART_NUM
-#define CMD_LINE_MAX 256
+#define CMD_LINE_MAX 640
 #define OUT_MAX 1536
 
 /* ------------------------------------------------------------------ state */
@@ -69,6 +71,8 @@ static int64_t s_beep_t = 0;            /* samples since beep start */
 typedef enum { PAT_MELODY = 0, PAT_PULSE, PAT_SWEEP, PAT_TONE } pattern_t;
 static const char *s_pat_names[] = {"melody", "pulse", "sweep", "tone"};
 static pattern_t s_beep_pat = PAT_MELODY;
+static volatile bool s_say_test = false;   /* say test: audio is consumed locally, not sent */
+static char *s_say_pending = NULL;         /* text to speak once SCO is up */
 static volatile bool s_tx_voice = false;   /* true: play embedded voice clip instead of tone */
 extern const uint8_t voice_pcm_start[] asm("_binary_voice_16k_pcm_start");
 extern const uint8_t voice_pcm_end[] asm("_binary_voice_16k_pcm_end");
@@ -377,6 +381,7 @@ static uint32_t hf_outgoing_cb(uint8_t *buf, uint32_t sz)
 {
     int16_t *pcm = (int16_t *)buf;
     uint32_t n = sz / 2;
+    if (!s_say_test && tts_active() && tts_read(pcm, n)) return sz;
     if (s_beep_on && s_beep_samples_left > 0) {
         int rate = sco_rate();
         float amp = 32767.0f * s_beep_vol;
@@ -427,6 +432,56 @@ static void beep_start(void)
         ESP_LOGI(TAG, "[TX] beep %s %.0f Hz %.1f s vol %.0f%% @%d Hz", s_pat_names[s_beep_pat], s_beep_hz,
                  s_beep_sec, s_beep_vol * 100, sco_rate());
     }
+}
+
+/* ------------------------------------------------------------ say (speech synthesis) */
+static void say_done(const tts_result_t *r)
+{
+    ESP_LOGI(TAG, "[TX] say %s: %.1f s of speech, synthesized in %.1f s, underruns %d (stack free %d, heap min %d)",
+             r->ok ? "done" : "stopped", r->audio_sec, r->synth_sec, r->underruns, r->stack_free, r->heap_min);
+    jb_t *e = ev_begin("playback");
+    if (e) {
+        jb_bool(e, "done", true);
+        jb_str(e, "type", "say");
+        jb_bool(e, "completed", r->ok);
+        jb_num(e, "sec", r->audio_sec);
+        jb_num(e, "synth_sec", r->synth_sec);
+        jb_int(e, "underruns", r->underruns);
+        jb_int(e, "heap_min", r->heap_min);
+    }
+    ev_send(e);
+}
+
+/* say test: stands in for the phone, taking audio at the pace SCO would (10 ms at a time) */
+static void say_test_task(void *arg)
+{
+    int16_t buf[160];
+    TickType_t t = xTaskGetTickCount();
+    while (tts_active()) {
+        tts_read(buf, 160);
+        vTaskDelayUntil(&t, pdMS_TO_TICKS(10));
+    }
+    s_say_test = false;
+    vTaskDelete(NULL);
+}
+
+static const char *say_start(const char *text, bool test)
+{
+    int rate = test ? 16000 : sco_rate();
+    ESP_LOGI(TAG, "[TX] say%s \"%s\" @%d Hz", test ? " (test: not sent)" : "", text, rate);
+    const char *err = tts_start(text, rate, 1.0f, say_done);
+    if (!err && test) {
+        s_say_test = true;
+        xTaskCreate(say_test_task, "saytest", 3072, NULL, 6, NULL);
+    }
+    return err;
+}
+
+static void say_cancel(void)
+{
+    free(s_say_pending);
+    s_say_pending = NULL;
+    tts_stop();
 }
 
 /* ------------------------------------------------------------ A2DP sink */
@@ -523,8 +578,15 @@ static void hf_cb(esp_hf_client_cb_event_t ev, esp_hf_client_cb_param_t *p)
             s_hf_audio == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
             esp_hf_client_register_data_callback(hf_incoming_cb, hf_outgoing_cb);
             if (s_beep_pending) beep_start();
+            if (s_say_pending) {
+                const char *err = say_start(s_say_pending, false);
+                if (err) ESP_LOGW(TAG, "say: %s", err);
+                free(s_say_pending);
+                s_say_pending = NULL;
+            }
         } else if (s_hf_audio == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
             s_beep_on = false;
+            say_cancel();
         }
         e = ev_begin("sco");
         if (e) jb_str(e, "state", hf_audio_str(s_hf_audio));
@@ -675,6 +737,7 @@ typedef struct {
     const char *id;
     int argc;
     char **argv;
+    char *line_end;     /* end of the raw command line (argv points into it) */
     jb_t j;
 } ctx_t;
 
@@ -770,7 +833,9 @@ static void c_help(ctx_t *c)
         "audio on|off               open/close SCO audio link",
         "beep [hz] [sec] [vol%] [melody|pulse|sweep|tone]  send to phone as mic (default 1000 1 50 melody)",
         "voice [vol%] [repeat]       send embedded Japanese voice clip (3.4s) to phone",
-        "beep stop                  stop beep/voice",
+        "say <text>                 speak Japanese text (kana is most reliable; kanji is converted best-effort)",
+        "say test <text>            same without sending: works with no phone, reports speed and memory",
+        "beep stop                  stop beep/voice/say",
         "rx on|off                  periodic RX level log",
         "dial <number> | answer | hangup | dtmf <digits> | redial",
         "name [alias]               Bluetooth name (saved)",
@@ -843,6 +908,7 @@ static void c_status(ctx_t *c)
     jb_bool(&c->j, "a2dp_rx_active", s_m_a2d.active);
     if (s_m_a2d.active) jb_num(&c->j, "a2dp_rx_db", s_m_a2d.last_db);
     jb_bool(&c->j, "beeping", s_beep_on || s_beep_pending);
+    jb_bool(&c->j, "speaking", tts_active() || s_say_pending);
     jb_end_obj(&c->j);
     jb_int(&c->j, "free_heap", esp_get_free_heap_size());
     jb_send(&c->j);
@@ -979,8 +1045,9 @@ static void c_audio(ctx_t *c)
 static void c_beep(ctx_t *c)
 {
     if (c->argc > 1 && !strcmp(c->argv[1], "stop")) {
-        bool was = s_beep_on || s_beep_pending;
+        bool was = s_beep_on || s_beep_pending || tts_active() || s_say_pending;
         s_beep_on = s_beep_pending = false;
+        say_cancel();
         reply_begin(c, true);
         jb_bool(&c->j, "stopped", was);
         jb_send(&c->j);
@@ -1015,6 +1082,7 @@ static void c_beep(ctx_t *c)
     }
     if (!need_hf(c)) return;
     s_beep_on = false;
+    say_cancel();
     s_beep_hz = hz;
     s_beep_sec = sec;
     s_beep_vol = vol / 100.0f;
@@ -1049,6 +1117,7 @@ static void c_voice(ctx_t *c)
     }
     if (!need_hf(c)) return;
     s_beep_on = false;
+    say_cancel();
     s_tx_voice = true;
     s_beep_sec = rep;                 /* repeat count in voice mode */
     s_beep_vol = vol / 100.0f;
@@ -1066,6 +1135,50 @@ static void c_voice(ctx_t *c)
         esp_hf_client_connect_audio(s_hf_peer);
         jb_str(&c->j, "sco", "connecting (starts when SCO is up)");
     }
+    jb_end_obj(&c->j);
+    jb_send(&c->j);
+}
+
+static void c_say(ctx_t *c)
+{
+    if (c->argc < 2) {
+        reply_err(c, "usage: say [test] <text>");
+        return;
+    }
+    /* the text is the rest of the line: undo the tokenizer's cuts */
+    char *text = c->argv[1];
+    for (char *p = text; p < c->line_end; p++) {
+        if (!*p || *p == '\t') *p = ' ';
+    }
+    if (!strncmp(text, "jack ", 5)) {
+        reply_err(c, "no audio output on this board (say goes to the phone only)");
+        return;
+    }
+    if (!strncmp(text, "bt ", 3)) text += 3;
+    bool dry = !strncmp(text, "test ", 5);     /* synthesize only: works without a phone */
+    if (dry) text += 5;
+    if (!dry && !need_hf(c)) return;
+    s_beep_on = s_beep_pending = false;
+    say_cancel();
+    for (int i = 0; i < 100 && tts_active(); i++) vTaskDelay(pdMS_TO_TICKS(10));
+    const char *sco;
+    if (dry || sco_up()) {
+        const char *err = say_start(text, dry);
+        if (err) {
+            reply_err(c, "say: %s", err);
+            return;
+        }
+        sco = dry ? "not used (test)" : "active";
+    } else {
+        s_say_pending = strdup(text);
+        esp_hf_client_connect_audio(s_hf_peer);
+        sco = "connecting (starts when SCO is up)";
+    }
+    reply_begin(c, true);
+    jb_obj(&c->j, "playing");
+    jb_str(&c->j, "type", "say");
+    jb_str(&c->j, "text", text);
+    jb_str(&c->j, "sco", sco);
     jb_end_obj(&c->j);
     jb_send(&c->j);
 }
@@ -1163,6 +1276,7 @@ static void handle_line(char *line)
 {
     char *argv[12];
     int argc = 0;
+    char *line_end = line + strlen(line);
     for (char *t = strtok(line, " \t"); t && argc < 12; t = strtok(NULL, " \t")) argv[argc++] = t;
     if (!argc) return;
     ctx_t c = {0};
@@ -1175,6 +1289,7 @@ static void handle_line(char *line)
     c.cmd = argv[0];
     c.argc = argc;
     c.argv = argv;
+    c.line_end = line_end;
     const char *k = c.cmd;
     if (!strcmp(k, "help")) c_help(&c);
     else if (!strcmp(k, "ping") || !strcmp(k, "version")) c_ping(&c);
@@ -1189,6 +1304,7 @@ static void handle_line(char *line)
     else if (!strcmp(k, "stop")) { char *a[] = {"beep", "stop"}; c.argc = 2; c.argv = a; c_beep(&c); }
     else if (!strcmp(k, "rx")) c_rx(&c);
     else if (!strcmp(k, "voice")) c_voice(&c);
+    else if (!strcmp(k, "say")) c_say(&c);
     else if (!strcmp(k, "dial")) c_dial(&c);
     else if (!strcmp(k, "redial")) c_redial(&c);
     else if (!strcmp(k, "answer")) c_answer(&c);
@@ -1289,7 +1405,7 @@ void app_main(void)
     addr2str(esp_bt_dev_get_address(), as);
     ESP_LOGI(TAG, "EmuBT %s ready: name \"%s\" address %s. type 'help'", VERSION, s_name, as);
 
-    xTaskCreate(console_task, "console", 6144, NULL, 5, NULL);
+    xTaskCreate(console_task, "console", 7168, NULL, 5, NULL);
     xTaskCreate(meter_task, "meter", 4096, NULL, 4, NULL);
     xTaskCreate(autoconnect_task, "autocon", 3072, NULL, 3, NULL);
 }

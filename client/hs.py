@@ -10,13 +10,41 @@ Both devices speak the same line protocol: one command per line, one JSON reply 
   python hs.py                           # interactive
   python hs.py -e                        # stream events (and ESP32 log lines)
 """
-import argparse, json, shlex, sys, time
+import argparse, json, os, shlex, sys, time
 
 import serial
 from serial.tools import list_ports
 
 VID, PID = 0x1D6B, 0x0104
 ESP_VIDS = {0x1A86, 0x10C4, 0x0403}   # CH340 / CP210x / FTDI (ESP32 boards)
+SAY_MAX = 10                          # ESP32 `say`: longest text, in characters
+
+
+def is_pi(port):
+    real = os.path.realpath(port)
+    return any(p.vid == VID and p.pid == PID and os.path.realpath(p.device) == real
+               for p in list_ports.comports())
+
+
+def check_say(line):
+    """ESP32 only: its on-board speech synthesis is reliable only for short hiragana text.
+    Returns the command line to send; raises ValueError if the text is not acceptable."""
+    words = line.split()
+    if not words or words[0].lower() != "say":
+        return line
+    opts = []
+    rest = words[1:]
+    while rest and rest[0] in ("bt", "test"):
+        opts.append(rest.pop(0))
+    text = " ".join(rest).strip("'\"")
+    if not text:
+        raise ValueError("usage: say [test] <hiragana>")
+    bad = sorted({c for c in text if not ("\u3041" <= c <= "\u3096" or c == "\u30fc")})
+    if bad:
+        raise ValueError("say: hiragana only on the ESP32 (not allowed: %s)" % " ".join(repr(c) for c in bad))
+    if len(text) > SAY_MAX:
+        raise ValueError("say: at most %d characters on the ESP32 (got %d)" % (SAY_MAX, len(text)))
+    return " ".join(["say"] + opts + [text])
 
 
 def find_port():
@@ -48,8 +76,15 @@ def main():
     s = serial.Serial(port, 115200, timeout=0.2)
     s.reset_input_buffer()
     seq = [0]
+    esp32 = not is_pi(port)
 
     def send(line):
+        if esp32:
+            try:
+                line = check_say(line)
+            except ValueError as e:
+                print(e, file=sys.stderr)
+                return {"ok": False}
         seq[0] += 1
         rid = f"{seq[0]}"
         s.write(f"#{rid} {line}\n".encode())

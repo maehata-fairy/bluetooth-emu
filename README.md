@@ -9,7 +9,7 @@
 | プロファイル | HFP/HSP（ヘッドセット側）+ A2DP（受信側） | HFP（ヘッドセット側）+ A2DP（受信側） |
 | PC との接続 | USB-C（Pi が USB 機器として見える。CDC-ACM） | ボードの USB（CH340 の USB シリアル） |
 | スマホから受信した音声 | イヤホンジャックに出力 | 音量レベルをログに出力 |
-| スマホへ送る音声 | ビープ / WAV ファイル / 日本語音声合成 | ビープ / 埋め込みの日本語音声 |
+| スマホへ送る音声 | ビープ / WAV ファイル / 日本語音声合成（Open JTalk） | ビープ / 埋め込みの日本語音声 / 日本語音声合成（awa-tts） |
 | 構築手順 | [btheadset/README.md](btheadset/README.md) | [esp32bt/README.md](esp32bt/README.md) |
 
 ## ディレクトリ構成
@@ -32,6 +32,7 @@ python3 client/hs.py -e                       # イベント（ESP32 版はロ�
 - オプション：`-r`（JSON を 1 行で表示）、`-t 秒`（応答待ちの時間、既定 35 秒）
 - ESP32 ボードは、DTR/RTS 信号の動かし方によってリセットされる。`hs.py` は信号を個別に操作しないので、ポートを開いてもリセットされない。
 - ESP32 のシリアルポートは、同時に 1 つのプログラムしか開けない。ログを見ながら操作したいときは対話モードを使う。
+- ESP32 版の `say` は、ひらがな（と長音「ー」）だけ、10 文字までに制限している。それ以外は送らずにエラーにする（Pi 版には制限なし）。
 
 ### sudo なしで使う / Dev Container から使う（Linux PC）
 シリアルポートは `root:dialout` の権限なので、そのままでは一般ユーザーやコンテナから開けない。PC 側に udev ルールを入れる。
@@ -70,9 +71,10 @@ Dev Container の場合は、`devcontainer.json` でシリアルデバイスへ�
 | `connect <addr>` / `disconnect <addr\|all>` | 接続 / 切断（ESP32 版はアドレスを省略すると前回の機器） | ✓ | ✓ |
 | `audio on` | 通話の音声経路（SCO）を開く（ESP32 版は `audio off` も可） | ✓ | ✓ |
 | `beep [hz] [秒] [音量%] [melody\|pulse\|sweep\|tone]` | テスト音をスマホへ送る（既定 1000 1 50 melody） | ✓ | ✓ |
-| `beep stop` / `stop` | 送信を止める | ✓ | ✓ |
+| `beep stop` / `stop` | 送信を止める（ビープ / 音声 / 音声合成） | ✓ | ✓ |
 | `voice` | 定型の日本語音声（「こちらはテスト用ヘッドセットです。聞こえますか？」）を送る | ✓ | ✓ |
-| `say [bt\|jack] <文章>` | 日本語の音声合成（Open JTalk）で送る | ✓ | |
+| `say [bt\|jack] <文章>` | 日本語の音声合成で送る（Pi：Open JTalk、ESP32：awa-tts。ESP32 版は `bt` のみで、`hs.py` からは**ひらがな 10 文字まで**） | ✓ | ✓ |
+| `say test <文章>` | 合成だけ行い、送らない（スマホなしで試せる。速度とメモリをログに出す） | | ✓ |
 | `play <wav> [bt\|jack]` | WAV ファイルを送る | ✓ | |
 | `rx on\|off` | Pi：受信音声をイヤホンジャックへ出す / ミュート。ESP32：受信レベルのログを出す / 止める | ✓ | ✓ |
 | `volume [%]` | イヤホンジャックの音量 | ✓ | |
@@ -91,4 +93,7 @@ Dev Container の場合は、`devcontainer.json` でシリアルデバイスへ�
 - 1 台のスマホが Pi 版と ESP32 版の両方につながっていると、通話音声がどちらに流れるかはスマホ次第になる。
 
 ## 音声素材のクレジット
-日本語音声は Open JTalk で合成している（声：HTS Voice "NIT ATR503 M001"、Nagoya Institute of Technology、CC-BY 3.0）。
+- Pi 版の `say` / `voice` と、ESP32 版の `voice`（埋め込み音声）は Open JTalk で合成している
+  （声：HTS Voice "NIT ATR503 M001"、Nagoya Institute of Technology、CC-BY 3.0）。
+- ESP32 版の `say` は [awa-tts](https://github.com/sizumita/awa-tts)（Apache License 2.0）をファームウェアに組み込んでいる。
+  詳細は [esp32bt/firmware/main/awa/README.md](esp32bt/firmware/main/awa/README.md)。

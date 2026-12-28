@@ -6,14 +6,17 @@ ESP32 をスマホ用の Bluetooth ヘッドセット「ESP32 Headset」にす�
 - 対象：無印 ESP32（従来型の Bluetooth に対応したもの）。動作確認は Freenove FNK0090A（ESP32-D0WD-V3、USB シリアルは CH340）。
   - ESP32-S3 / C3 などは BLE しか持たず、HFP を使えないので非対応。
 - 音声の出力先はない。スマホから受信した音声は、1 秒ごとの音量レベルとしてログに出る。
-- スマホへ送る音声は、生成したビープか、ファームウェアに埋め込んだ日本語音声。
+- スマホへ送る音声は、生成したビープ、ファームウェアに埋め込んだ日本語音声、または `say` コマンドの音声合成（awa-tts）。
 
 ## 構成
 | ファイル | 内容 |
 |---|---|
 | `firmware/main/main.c` | ファームウェア本体（Bluedroid：HFP HF + A2DP sink、シリアルのコマンド処理） |
 | `firmware/main/voice_16k.pcm` | 埋め込みの日本語音声（16kHz、16bit、モノラル、生データ、3.4 秒） |
-| `firmware/sdkconfig.defaults` | ビルド設定（BR/EDR のみ、HFP クライアント、SCO を HCI 経由、A2DP sink） |
+| `firmware/main/tts.c` | `say` の本体（文を区切って順に合成し、通話音声として送り出すタスク） |
+| `firmware/main/tts_dsp.c` | 文の区切りと、24kHz → 16kHz / 8kHz の変換 |
+| `firmware/main/awa/` | 取り込んだ awa-tts（[変更点](firmware/main/awa/README.md)） |
+| `firmware/sdkconfig.defaults` | ビルド設定（BR/EDR のみ、HFP クライアント、SCO を HCI 経由、A2DP sink、アプリ領域 1.5MB） |
 
 ## ビルド環境（初回のみ）
 ESP-IDF v6.1 を使う。Raspberry Pi 4（arm64）上でビルドできることを確認済み。
@@ -27,7 +30,7 @@ git clone -b v6.1.1 --recursive --shallow-submodules https://github.com/espressi
 ```
 . ~/esp-idf/export.sh
 cd esp32bt/firmware
-idf.py set-target esp32                 # 初回のみ（sdkconfig が作られる）
+idf.py set-target esp32                 # 初回のみ（sdkconfig が作られる）。sdkconfig.defaults を変えたあとも、sdkconfig を消してやり直す
 idf.py build
 idf.py -p /dev/ttyUSB0 flash
 idf.py -p /dev/ttyUSB0 monitor          # 起動ログの確認（Ctrl-] で終了。開くと ESP32 はリセットされる）
@@ -56,6 +59,24 @@ I (9800) EMUBT: RING!
 I (9810) EMUBT: Caller ID: 09012345678
 ```
 
+## 音声合成（say）
+```
+python3 ../../client/hs.py -p /dev/ttyUSB0 say こんにちは
+python3 ../../client/hs.py -p /dev/ttyUSB0 say test こんにちは      # 合成だけ行い、送らない（スマホなしで試せる）
+```
+- 合成は ESP32 の中で行う。PC からは文章を送るだけ。
+- **`hs.py` から送れるのは、ひらがな（と長音「ー」）だけ、10 文字まで。** それ以外（漢字、カタカナ、句読点、空白、11 文字以上）は
+  `hs.py` が送らずにエラーにする。空きメモリが少なく、長い文や漢字では動作が不安定になりやすいため、確実に動く範囲に絞っている。
+  - 上限は `client/hs.py` の `SAY_MAX`。
+  - 制限は `hs.py` 側だけにあり、ファームウェアは制限していない。ターミナルソフトなどから直接送れば、長い文や漢字かな交じり文も
+    受け付ける（12 かな前後の塊に区切って順に合成する。漢字の読みは 5.6KB の小さなモデルによる変換で、よく間違える）。
+- 合成の速さは実時間の約 2 倍（4.5 秒の音声に 2.1 秒）。
+- 声は awa-tts の 2KB モデルによるもので、Open JTalk の埋め込み音声（`voice`）とは別の声・音質になる。
+- 終わると、ログに 1 行出る（`events on` なら `playback` イベントも届く）。`underruns` は、合成が間に合わず音が途切れた回数。
+  ```
+  I (10887) EMUBT: [TX] say done: 4.5 s of speech, synthesized in 2.1 s, underruns 0 (stack free 6672, heap min 40776)
+  ```
+
 ## 埋め込み音声の作り直し
 Open JTalk で合成し、前後の無音を削って、最大音量の 70% に揃えてから生データにする（Pi 上で実行）。
 声のモデルは 48kHz 用なので、16kHz で出力するときは `-p 80` が必要（付けないと話す速さが遅くなる）。
@@ -75,7 +96,7 @@ open("firmware/main/voice_16k.pcm", "wb").write(array.array("h", (int(x * g) for
 EOF
 ```
 文言を変えたら、`main.c` の `c_voice()` にある `"text"` の文字列も合わせて直す。
-アプリ領域の空きは残り約 8%（約 85KB）。これより長い音声を入れるには、パーティションの設定を変える必要がある。
+アプリ領域（1.5MB）の空きは残り約 31%（約 470KB）。
 
 ## メモ
 - 通話の音声は、ソフトウェアで直接やりとりする方式（Voice over HCI）。広帯域（mSBC）と通常品質（CVSD）のどちらにも対応している。
